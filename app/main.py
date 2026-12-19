@@ -1,5 +1,4 @@
 import os
-import glob # this helps in storing all pdfs files together in a list or an array
 import warnings
 from dotenv import load_dotenv # this is used to load the api key which plays an important role in the project i.e communicating with the llm
 # i am using fast api web server which will connect my rag system to the frontend 
@@ -8,10 +7,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel # this helps in ensuring whether the session id of user is generated and whether the user has given the questions as an input 
 
-from langchain_community.document_loaders import PyPDFLoader # this is used to read and open pdf files
-from langchain_text_splitters import RecursiveCharacterTextSplitter # converts long texts into small chunks or overlapping cards
-from langchain_huggingface import HuggingFaceEmbeddings #embedding models chose , which converts text cards into vector numbers
-from langchain_chroma import Chroma # vector database
 from langchain_google_genai import ChatGoogleGenerativeAI #answers the user's questions
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.runnables import RunnableLambda # this is used to provide event listeners
@@ -19,8 +14,9 @@ from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_community.chat_message_histories import SQLChatMessageHistory # our model also has conversational memory
 from langchain_core.output_parsers import StrOutputParser
 
-from langchain_community.retrievers import BM25Retriever
-from langchain_classic.retrievers import EnsembleRetriever
+from sentence_transformers import CrossEncoder
+from app.hybrid_index import build_or_open_index
+from app.retrieval_ranking import adaptive_sparse_weight, fuse_rankings, select_diverse_evidence
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 load_dotenv()
@@ -44,43 +40,26 @@ def get_session_history(session_id: str):
     )
 
 def initialize_rag_system():
-    pdf_files = glob.glob("data/*.pdf")
+    pdf_files = sorted(os.path.join("data", name) for name in os.listdir("data") if name.lower().endswith(".pdf")) if os.path.isdir("data") else []
     if not pdf_files:
         print("❌ No PDF files found in 'data/' directory.")
         return None
 
-    all_pages = []
-    for pdf_path in pdf_files:
-        loader = PyPDFLoader(pdf_path)
-        all_pages.extend(loader.load())
-
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=150
+    print("⚡ Opening or building the batched disk-backed hybrid index...")
+    vector_db, bm25_retriever, index_dir = build_or_open_index(
+        pdf_files,
+        index_root=os.getenv("RAG_INDEX_DIR", "./rag_index"),
+        embedding_model_name=os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
+        batch_size=int(os.getenv("INDEX_BATCH_SIZE", "64")),
     )
-    chunks = text_splitter.split_documents(all_pages)
-
-    print("⚡ Initializing vector database...")
-    embedding_model = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-    
-    vector_db = Chroma.from_documents(
-        documents=chunks, 
-        embedding=embedding_model,
-        persist_directory="./chroma_db"
-    )
-
-    # 1. Sparse Keyword Retriever (BM25)
-    bm25_retriever = BM25Retriever.from_documents(chunks)
-    bm25_retriever.k = 4
-
-    # 2. Dense Vector Retriever (ChromaDB)
-    vector_retriever = vector_db.as_retriever(search_kwargs={"k": 4})
-
-    # 3. Hybrid Ensemble Retriever (RRF Weighting)
-    retriever = EnsembleRetriever(
-        retrievers=[bm25_retriever, vector_retriever],
-        weights=[0.5, 0.5]
-    )
+    print(f"📚 Index ready: {index_dir}")
+    candidate_k = max(1, min(100, int(os.getenv("RETRIEVAL_CANDIDATES", "24"))))
+    bm25_retriever.k = candidate_k
+    vector_retriever = vector_db.as_retriever(search_kwargs={"k": candidate_k})
+    reranker_name = os.getenv("RERANKER_MODEL", "").strip()
+    reranker = CrossEncoder(reranker_name) if reranker_name else None
+    if reranker:
+        print(f"🎯 Cross-encoder reranking enabled: {reranker_name}")
 
     print("🤖 Connecting to Google Gemini API...")
     llm = ChatGoogleGenerativeAI(
@@ -125,6 +104,19 @@ Context:
     def format_docs(docs):
         return "\n\n".join(doc.page_content for doc in docs)
 
+    def retrieve_for_query(query: str):
+        sparse_docs = bm25_retriever.invoke(query)
+        dense_docs = vector_retriever.invoke(query)
+        sparse_weight = adaptive_sparse_weight(query)
+        candidates = fuse_rankings(
+            [sparse_docs, dense_docs], [sparse_weight, 1.0 - sparse_weight]
+        )
+        if reranker and candidates:
+            pairs = [(query, doc.page_content) for doc in candidates]
+            scores = reranker.predict(pairs, show_progress_bar=False)
+            candidates = [doc for _, doc in sorted(zip(scores, candidates), key=lambda pair: pair[0], reverse=True)]
+        return candidates
+
     def rag_with_sources(input_data):
         raw_question = input_data["question"]
         chat_history = input_data.get("chat_history", [])
@@ -138,17 +130,16 @@ Context:
             standalone_question = raw_question
             
         sub_queries_raw = query_decomposer.invoke({"question": standalone_question})
-        sub_queries = [q.strip() for q in sub_queries_raw.split("\n") if q.strip()]
+        sub_queries = [q.strip(" -*\t") for q in sub_queries_raw.split("\n") if q.strip(" -*\t")]
+        sub_queries = list(dict.fromkeys([standalone_question, *sub_queries]))[:5]
         
-        retrieved_docs = [] # de-duplication function (prevents redundancy)
-        doc_ids = set()
-        
-        for query in sub_queries:
-            docs = retriever.invoke(query)
-            for doc in docs:
-                if doc.page_content not in doc_ids:
-                    doc_ids.add(doc.page_content)
-                    retrieved_docs.append(doc)
+        slot_results = [retrieve_for_query(query) for query in sub_queries]
+        retrieved_docs = select_diverse_evidence(
+            slot_results,
+            max_docs=int(os.getenv("CONTEXT_MAX_DOCS", "12")),
+            max_words=int(os.getenv("CONTEXT_MAX_WORDS", "7000")),
+            diversity=float(os.getenv("CONTEXT_DIVERSITY", "0.35")),
+        )
         
         formatted_context = format_docs(retrieved_docs)
         

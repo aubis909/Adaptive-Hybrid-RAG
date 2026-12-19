@@ -3,4 +3,8 @@ venv/
 *.pyc
 __pycache__/
 chroma_db/
+rag_index/
+benchmarks/data/
+benchmarks/results*.json
 chat_history.db
+.hf_cache/
